@@ -1,0 +1,495 @@
+name: Build keyboard APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/my/keyboard app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'my.keyboard'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'my.keyboard'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions { encoding 'UTF-8' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Моя клавиатура">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Keyboard" android:exported="true"
+                  android:permission="android.permission.BIND_INPUT_METHOD">
+                <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>
+                <meta-data android:name="android.view.im" android:resource="@xml/method"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/method.xml <<'EOF'
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"/>
+          EOF
+
+          cat > app/src/main/java/my/keyboard/MainActivity.java <<'EOF'
+          package my.keyboard;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(40, 80, 40, 40);
+
+                  Button enable = new Button(this);
+                  enable.setText("1. Включить клавиатуру");
+                  enable.setOnClickListener(v ->
+                          startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));
+
+                  Button choose = new Button(this);
+                  choose.setText("2. Выбрать клавиатуру");
+                  choose.setOnClickListener(v ->
+                          ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                                  .showInputMethodPicker());
+
+                  EditText test = new EditText(this);
+                  test.setHint("Проверьте здесь");
+
+                  root.addView(enable);
+                  root.addView(choose);
+                  root.addView(test);
+                  setContentView(root);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/my/keyboard/Keyboard.java <<'EOF'
+          package my.keyboard;
+
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.inputmethodservice.InputMethodService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.TextUtils;
+          import android.view.*;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputConnection;
+          import android.widget.*;
+
+          public class Keyboard extends InputMethodService {
+              // Цвета: меняйте здесь
+              static final String BACKGROUND = "#101418";
+              static final String KEY = "#2A3139";
+              static final String SPECIAL = "#3D5AFE";
+              static final String TEXT = "#FFFFFF";
+
+              static final String[] RU = {"йцукенгшщзх", "фывапролджэ", "ячсмитьбюъё"};
+              static final String[] EN = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+              static final String[] SYM = {"1234567890", "@#№_&-+()/", "*\"':;!?=%"};
+
+              boolean russian = true, shift = false, symbols = false;
+              LinearLayout root, bar;
+                        boolean emoji = false, tools = false, calc = false;
+              String expr = "";
+                        static final String[] EMOJI = {"😀😂🤣😊😍😘😎🤔", "😢😭😡🥺😴🤯🥳😱", "👍👎👌🙏👏💪🔥❤️"};
+                        static final String COMMON = "привет пока спасибо пожалуйста хорошо плохо сегодня завтра вчера сейчас потом тоже только очень можно нужно будет было есть когда почему потому как что это где кто фото фотографии сделать сделай добавь клавиатура телефон hello thanks good please today tomorrow what when where";
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final Runnable repeat = new Runnable() {
+                  public void run() {
+                      delete();
+                      handler.postDelayed(this, 60);
+                  }
+              };
+
+              @Override
+              public View onCreateInputView() {
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.parseColor(BACKGROUND));
+                  root.setPadding(4, 8, 4, 8);
+                  draw();
+                  return root;
+              }
+
+              @Override
+              public void onFinishInputView(boolean finishing) {
+                  handler.removeCallbacks(repeat);
+                  super.onFinishInputView(finishing);
+              }
+
+              void draw() {
+                  root.removeAllViews();
+                            bar = row();
+                            drawBar();
+                  if (calc) {
+                      LinearLayout top = row();
+                      key(top, expr.isEmpty() ? "0" : expr, 4f, BACKGROUND, v -> {});
+                      key(top, "Вставить", 2f, SPECIAL, v -> type(expr));
+                      for (String line : new String[] {"789÷", "456×", "123−", "0.=+"}) {
+                          LinearLayout row = row();
+                          for (char c : line.toCharArray()) {
+                              String k = String.valueOf(c);
+                              key(row, k, 1f, KEY, v -> {
+                                  if (k.equals("=")) {
+                                      expr = solve(expr);
+                                  } else {
+                                      if (expr.equals("Ошибка")) expr = "";
+                                      expr += k;
+                                  }
+                                  draw();
+                              });
+                          }
+                      }
+                      LinearLayout last = row();
+                      key(last, "АБВ", 1f, SPECIAL, v -> { calc = false; draw(); });
+                      key(last, "C", 1f, KEY, v -> { expr = ""; draw(); });
+                      key(last, "⌫", 1f, SPECIAL, v -> {
+                          expr = expr.equals("Ошибка") || expr.isEmpty() ? "" : expr.substring(0, expr.length() - 1);
+                          draw();
+                      });
+                      return;
+                  }
+                  if (tools) {
+                      LinearLayout row = row();
+                      key(row, "Перевод", 1f, SPECIAL, v -> translate());
+                      key(row, "Калькулятор", 1f, SPECIAL, v -> { calc = true; tools = false; draw(); });
+                  }
+                            if (emoji) {
+                                for (String line : EMOJI) {
+                                    LinearLayout row = row();
+                                    for (int j = 0; j < line.length(); ) {
+                                        int end = j + Character.charCount(line.codePointAt(j));
+                                        if (end < line.length() && line.charAt(end) == '\uFE0F') end++;
+                                        String e = line.substring(j, end);
+                                        key(row, e, 1f, KEY, v -> type(e));
+                                        j = end;
+                                    }
+                                }
+                                LinearLayout last = row();
+                                key(last, "АБВ", 1f, SPECIAL, v -> { emoji = false; draw(); });
+                                key(last, "пробел", 3f, KEY, v -> type(" "));
+                                key(last, "⌫", 1f, SPECIAL, v -> delete());
+                                return;
+                            }
+                  String[] rows = symbols ? SYM : russian ? RU : EN;
+                  for (int i = 0; i < rows.length; i++) {
+                      LinearLayout row = row();
+                      if (i == 2 && !symbols) {
+                          key(row, shift ? "⬆" : "⇧", 1.4f, SPECIAL, v -> { shift = !shift; draw(); });
+                      }
+                      for (char c : rows[i].toCharArray()) {
+                          String s = String.valueOf(c);
+                          String label = shift && !symbols ? s.toUpperCase() : s;
+                          key(row, label, 1f, KEY, v -> {
+                              type(label);
+                              if (shift) { shift = false; draw(); }
+                          });
+                      }
+                      if (i == 2) {
+                          View back = key(row, "⌫", 1.4f, SPECIAL, null);
+                          back.setOnTouchListener((v, e) -> {
+                              if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                                  delete();
+                                  handler.postDelayed(repeat, 400);
+                              } else if (e.getAction() == MotionEvent.ACTION_UP
+                                      || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                                  handler.removeCallbacks(repeat);
+                              }
+                              return true;
+                          });
+                      }
+                  }
+                  LinearLayout bottom = row();
+                  key(bottom, symbols ? "АБВ" : "?123", 1.5f, SPECIAL, v -> { symbols = !symbols; draw(); });
+                  key(bottom, russian ? "RU" : "EN", 1.2f, SPECIAL, v -> {
+                      russian = !russian; symbols = false; draw();
+                  });
+                  key(bottom, ",", 1f, KEY, v -> type(","));
+                  key(bottom, "пробел", 4f, KEY, v -> type(" "));
+                  key(bottom, ".", 1f, KEY, v -> type("."));
+                  key(bottom, "⏎", 1.5f, SPECIAL, v -> enter());
+              }
+
+              String solve(String e) {
+                  try {
+                      String t = e.replace("×", "*").replace("÷", "/").replace("−", "-");
+                      double sum = 0;
+                      java.util.regex.Matcher m = java.util.regex.Pattern
+                              .compile("([+-]?)(-?[0-9.]+(?:[*/]-?[0-9.]+)*)").matcher(t);
+                      int end = 0;
+                      while (m.find()) {
+                          if (m.start() != end || (end > 0 && m.group(1).isEmpty())) return "Ошибка";
+                          end = m.end();
+                          String[] n = m.group(2).split("(?=[*/])");
+                          double x = Double.parseDouble(n[0]);
+                          for (int j = 1; j < n.length; j++) {
+                              double y = Double.parseDouble(n[j].substring(1));
+                              x = n[j].charAt(0) == '*' ? x * y : x / y;
+                          }
+                          sum += m.group(1).equals("-") ? -x : x;
+                      }
+                      if (end != t.length() || end == 0 || Double.isInfinite(sum) || Double.isNaN(sum)) return "Ошибка";
+                      return new java.math.BigDecimal(sum).round(new java.math.MathContext(12))
+                              .stripTrailingZeros().toPlainString().replace("-", "−");
+                  } catch (NumberFormatException x) {
+                      return "Ошибка";
+                  }
+              }
+
+              void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+              }
+
+              void translate() {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null || isPrivate()) return;
+                  CharSequence sel = ic.getSelectedText(0);
+                  boolean selected = !TextUtils.isEmpty(sel);
+                  CharSequence source = selected ? sel : ic.getTextBeforeCursor(501, 0);
+                  if (TextUtils.isEmpty(source)) { toast("Сначала напишите текст"); return; }
+                  String text = source.toString();
+                  if (text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 500) {
+                      toast("Выделите кусок покороче");
+                      return;
+                  }
+                  String pair = text.matches("(?s).*[а-яА-ЯёЁ].*") ? "ru|en" : "en|ru";
+                  toast("Перевожу…");
+                  new Thread(() -> {
+                      try {
+                          java.net.URL url = new java.net.URL("https://api.mymemory.translated.net/get?q="
+                                  + java.net.URLEncoder.encode(text, "UTF-8")
+                                  + "&langpair=" + java.net.URLEncoder.encode(pair, "UTF-8"));
+                          java.net.HttpURLConnection c = (java.net.HttpURLConnection) url.openConnection();
+                          c.setConnectTimeout(8000);
+                          c.setReadTimeout(8000);
+                          String body;
+                          try (java.util.Scanner in = new java.util.Scanner(c.getInputStream(), "UTF-8")) {
+                              body = in.useDelimiter("\\A").next();
+                          }
+                          org.json.JSONObject json = new org.json.JSONObject(body);
+                          if (json.getInt("responseStatus") != 200) throw new Exception();
+                          String result = json.getJSONObject("responseData").getString("translatedText");
+                          handler.post(() -> {
+                              InputConnection now = getCurrentInputConnection();
+                              if (now != ic) return;
+                              CharSequence check = selected ? now.getSelectedText(0)
+                                      : now.getTextBeforeCursor(501, 0);
+                              if (check == null || !text.equals(check.toString())) return;
+                              if (!selected) now.deleteSurroundingText(text.length(), 0);
+                              now.commitText(result, 1);
+                          });
+                      } catch (Exception x) {
+                          handler.post(() -> toast("Не удалось перевести"));
+                      }
+                  }).start();
+              }
+
+                        void drawBar() {
+                            if (bar == null) return;
+                            bar.removeAllViews();
+                            key(bar, "⊞", 1f, KEY, v -> { tools = !tools; calc = false; emoji = false; draw(); });
+                            if (tools) {
+                                key(bar, "Всё", 1.5f, KEY, v -> menu(android.R.id.selectAll));
+                                key(bar, "Копир.", 1.5f, KEY, v -> menu(android.R.id.copy));
+                                key(bar, "Вставить", 2f, KEY, v -> menu(android.R.id.paste));
+                                key(bar, "▾", 1f, KEY, v -> requestHideSelf(0));
+                                return;
+                            }
+                            String word = currentWord();
+                            java.util.List<String> found = new java.util.ArrayList<>();
+                            if (!word.isEmpty()) {
+                                java.util.Set<String> all = new java.util.LinkedHashSet<>(learned());
+                                all.addAll(java.util.Arrays.asList(COMMON.split(" ")));
+                                String start = word.toLowerCase();
+                                for (String w : all) {
+                                    if (found.size() < 2 && w.startsWith(start) && !w.equals(start)) found.add(w);
+                                }
+                            }
+                            for (int n = 0; n < 2; n++) {
+                                String w = n < found.size() ? found.get(n) : "";
+                                if (!w.isEmpty() && Character.isUpperCase(word.charAt(0))) {
+                                    w = w.substring(0, 1).toUpperCase() + w.substring(1);
+                                }
+                                String result = w;
+                                key(bar, result, 3f, BACKGROUND, v -> {
+                                    InputConnection ic = getCurrentInputConnection();
+                                    if (ic == null || result.isEmpty()) return;
+                                    ic.deleteSurroundingText(currentWord().length(), 0);
+                                    ic.commitText(result + " ", 1);
+                                });
+                            }
+                            key(bar, "Aa", 1f, KEY, v -> changeCase());
+                            key(bar, "☺", 1f, KEY, v -> { emoji = !emoji; draw(); });
+                        }
+
+                        boolean isPrivate() {
+                            EditorInfo info = getCurrentInputEditorInfo();
+                            if (info == null) return true;
+                            int type = info.inputType & 0xfff;
+                            return type == 0x81 || type == 0x91 || type == 0xe1 || type == 0x12
+                                    || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+                        }
+
+                        String currentWord() {
+                            InputConnection ic = getCurrentInputConnection();
+                            if (ic == null || isPrivate()) return "";
+                            CharSequence before = ic.getTextBeforeCursor(40, 0);
+                            if (before == null) return "";
+                            int start = before.length();
+                            while (start > 0 && Character.isLetter(before.charAt(start - 1))) start--;
+                            return before.subSequence(start, before.length()).toString();
+                        }
+
+                        java.util.Set<String> learned() {
+                            return getSharedPreferences("words", MODE_PRIVATE)
+                                    .getStringSet("list", new java.util.HashSet<>());
+                        }
+
+                        void learn() {
+                            String word = currentWord().toLowerCase();
+                            if (word.length() < 3) return;
+                            java.util.Set<String> words = new java.util.HashSet<>(learned());
+                            if (words.add(word)) {
+                                getSharedPreferences("words", MODE_PRIVATE).edit().putStringSet("list", words).apply();
+                            }
+                        }
+
+                        void menu(int id) {
+                            InputConnection ic = getCurrentInputConnection();
+                            if (ic != null) ic.performContextMenuAction(id);
+                        }
+
+                        void changeCase() {
+                            InputConnection ic = getCurrentInputConnection();
+                            if (ic == null) return;
+                            CharSequence sel = ic.getSelectedText(0);
+                            if (TextUtils.isEmpty(sel)) return;
+                            String t = sel.toString();
+                            ic.commitText(t.equals(t.toUpperCase()) ? t.toLowerCase() : t.toUpperCase(), 1);
+                        }
+
+                        @Override
+                        public void onUpdateSelection(int a, int b, int c, int d, int e, int f) {
+                            super.onUpdateSelection(a, b, c, d, e, f);
+                            drawBar();
+                        }
+
+                        @Override
+                        public void onStartInputView(EditorInfo info, boolean restarting) {
+                            super.onStartInputView(info, restarting);
+                            emoji = false;
+                            tools = false;
+                            calc = false;
+                            expr = "";
+                            draw();
+                        }
+
+              LinearLayout row() {
+                  LinearLayout row = new LinearLayout(this);
+                  root.addView(row);
+                  return row;
+              }
+
+              View key(LinearLayout row, String label, float weight, String color, View.OnClickListener click) {
+                  TextView t = new TextView(this);
+                  t.setText(label);
+                  t.setTextSize(20);
+                  t.setSingleLine(true);
+                  t.setEllipsize(TextUtils.TruncateAt.END);
+                  t.setTextColor(Color.parseColor(TEXT));
+                  t.setGravity(Gravity.CENTER);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(color));
+                  bg.setCornerRadius(16);
+                  t.setBackground(bg);
+                  if (click != null) {
+                      t.setOnClickListener(v -> {
+                          v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                          click.onClick(v);
+                      });
+                  }
+                  int height = (int) (52 * getResources().getDisplayMetrics().density);
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, height, weight);
+                  p.setMargins(3, 5, 3, 5);
+                  row.addView(t, p);
+                  return t;
+              }
+
+              void type(String s) {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  if (s.equals(" ") || s.equals(",") || s.equals(".")) learn();
+                  ic.commitText(s, 1);
+              }
+
+              void delete() {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  if (TextUtils.isEmpty(ic.getSelectedText(0))) {
+                      ic.deleteSurroundingTextInCodePoints(1, 0);
+                  } else {
+                      ic.commitText("", 1);
+                  }
+              }
+
+              void enter() {
+                  InputConnection ic = getCurrentInputConnection();
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  if (ic == null || info == null) return;
+                  int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                  boolean noAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+                  if (!noAction && action != EditorInfo.IME_ACTION_NONE
+                          && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                      ic.performEditorAction(action);
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+                  }
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keyboard-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
