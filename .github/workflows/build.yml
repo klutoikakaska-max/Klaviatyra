@@ -35,7 +35,8 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
-            <application android:label="Моя клавиатура">
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <application android:allowBackup="false" android:label="Моя клавиатура">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -60,8 +61,10 @@ jobs:
 
           import android.app.Activity;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.text.InputType;
           import android.view.inputmethod.InputMethodManager;
           import android.widget.*;
 
@@ -72,25 +75,50 @@ jobs:
                   LinearLayout root = new LinearLayout(this);
                   root.setOrientation(LinearLayout.VERTICAL);
                   root.setPadding(40, 80, 40, 40);
+                  SharedPreferences p = getSharedPreferences("ai", MODE_PRIVATE);
 
-                  Button enable = new Button(this);
-                  enable.setText("1. Включить клавиатуру");
-                  enable.setOnClickListener(v ->
+                  button(root, "1. Включить клавиатуру", () ->
                           startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));
+                  button(root, "2. Выбрать клавиатуру", () ->
+                          ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker());
 
-                  Button choose = new Button(this);
-                  choose.setText("2. Выбрать клавиатуру");
-                  choose.setOnClickListener(v ->
-                          ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
-                                  .showInputMethodPicker());
+                  Switch on = new Switch(this);
+                  on.setText("ИИ включён");
+                  on.setChecked(p.getBoolean("on", false));
+                  root.addView(on);
+                  EditText url = field(root, "Адрес API", p.getString("url", "https://api.openai.com/v1/chat/completions"));
+                  EditText model = field(root, "Название модели", p.getString("model", ""));
+                  EditText key = field(root, "API-ключ", p.getString("key", ""));
+                  key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
 
-                  EditText test = new EditText(this);
-                  test.setHint("Проверьте здесь");
+                  button(root, "Сохранить", () -> {
+                      p.edit().putBoolean("on", on.isChecked())
+                              .putString("url", url.getText().toString().trim())
+                              .putString("model", model.getText().toString().trim())
+                              .putString("key", key.getText().toString().trim())
+                              .apply();
+                      Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show();
+                  });
+                  field(root, "Проверьте клавиатуру здесь", "");
 
-                  root.addView(enable);
-                  root.addView(choose);
-                  root.addView(test);
-                  setContentView(root);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(root);
+                  setContentView(scroll);
+              }
+
+              void button(LinearLayout root, String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> action.run());
+                  root.addView(b);
+              }
+
+              EditText field(LinearLayout root, String hint, String value) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setText(value);
+                  root.addView(e);
+                  return e;
               }
           }
           EOF
@@ -98,34 +126,43 @@ jobs:
           cat > app/src/main/java/my/keyboard/Keyboard.java <<'EOF'
           package my.keyboard;
 
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
           import android.graphics.Color;
+          import android.graphics.Paint;
           import android.graphics.drawable.GradientDrawable;
           import android.inputmethodservice.InputMethodService;
           import android.os.Handler;
           import android.os.Looper;
+          import android.provider.AlarmClock;
           import android.text.TextUtils;
           import android.view.*;
           import android.view.inputmethod.EditorInfo;
           import android.view.inputmethod.InputConnection;
           import android.widget.*;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.util.*;
+          import org.json.*;
 
           public class Keyboard extends InputMethodService {
-              // Цвета: меняйте здесь
-              static final String BACKGROUND = "#101418";
-              static final String KEY = "#2A3139";
-              static final String SPECIAL = "#3D5AFE";
-              static final String TEXT = "#FFFFFF";
-
-              static final String[] RU = {"йцукенгшщзх", "фывапролджэ", "ячсмитьбюъё"};
+              static final String BACKGROUND = "#1B1B1B", KEY = "#2B2B2B", SPECIAL = "#454545", ENTER = "#1F3F8F";
+              static final String[] RU = {"йцукенгшщзх", "фывапролджэ", "ячсмитьбю"};
               static final String[] EN = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
               static final String[] SYM = {"1234567890", "@#№_&-+()/", "*\"':;!?=%"};
+              static final String[] EMOJI = {"😀😂🤣😊😍😘😎🤔", "😢😭😡🥺😴🤯🥳😱", "👍👎👌🙏👏💪🔥🎄"};
+              static final String COMMON = "привет пока спасибо пожалуйста хорошо плохо сегодня завтра вчера сейчас потом тоже только очень можно нужно будет было есть когда почему потому как что это где кто фото сделать сделай добавь клавиатура телефон hello thanks good please today tomorrow what when where";
 
+              static final int LETTERS = 0, EMOJIS = 1, TOOLS = 2, CALC = 3, TIMER = 4, NEWYEAR = 5;
+              int screen = LETTERS;
               boolean russian = true, shift = false, symbols = false;
-              LinearLayout root, bar;
-                        boolean emoji = false, tools = false, calc = false;
               String expr = "";
-                        static final String[] EMOJI = {"😀😂🤣😊😍😘😎🤔", "😢😭😡🥺😴🤯🥳😱", "👍👎👌🙏👏💪🔥❤️"};
-                        static final String COMMON = "привет пока спасибо пожалуйста хорошо плохо сегодня завтра вчера сейчас потом тоже только очень можно нужно будет было есть когда почему потому как что это где кто фото фотографии сделать сделай добавь клавиатура телефон hello thanks good please today tomorrow what when where";
+              LinearLayout root, bar;
+              TextView shiftKey, clock;
+              final List<TextView> letters = new ArrayList<>();
               final Handler handler = new Handler(Looper.getMainLooper());
               final Runnable repeat = new Runnable() {
                   public void run() {
@@ -133,6 +170,15 @@ jobs:
                       handler.postDelayed(this, 60);
                   }
               };
+              final Runnable tick = new Runnable() {
+                  public void run() {
+                      if (clock == null) return;
+                      clock.setText(untilNewYear());
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              interface Job { String run(String text) throws Exception; }
 
               @Override
               public View onCreateInputView() {
@@ -145,110 +191,380 @@ jobs:
               }
 
               @Override
+              public void onStartInputView(EditorInfo info, boolean restarting) {
+                  super.onStartInputView(info, restarting);
+                  screen = LETTERS;
+                  symbols = false;
+                  expr = "";
+                  draw();
+                  autoShift();
+              }
+
+              @Override
               public void onFinishInputView(boolean finishing) {
                   handler.removeCallbacks(repeat);
+                  handler.removeCallbacks(tick);
                   super.onFinishInputView(finishing);
               }
 
+              @Override
+              public void onUpdateSelection(int a, int b, int c, int d, int e, int f) {
+                  super.onUpdateSelection(a, b, c, d, e, f);
+                  drawBar();
+                  autoShift();
+              }
+
+              // Меняет только буквы, без перерисовки: иначе удержание ⌫ не остановится
+              void setShift(boolean value) {
+                  shift = value;
+                  for (TextView t : letters) {
+                      String s = t.getText().toString();
+                      t.setText(shift ? s.toUpperCase() : s.toLowerCase());
+                  }
+                  if (shiftKey != null) shiftKey.setText(shift ? "⬆" : "⇧");
+              }
+
+              void autoShift() {
+                  InputConnection ic = getCurrentInputConnection();
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  if (ic == null || info == null || symbols) return;
+                  setShift(ic.getCursorCapsMode(info.inputType) != 0);
+              }
+
+              void show(int next) {
+                  screen = next;
+                  draw();
+              }
+
               void draw() {
+                  if (root == null) return;
+                  handler.removeCallbacks(tick);
+                  handler.removeCallbacks(repeat);
                   root.removeAllViews();
-                            bar = row();
-                            drawBar();
-                  if (calc) {
-                      LinearLayout top = row();
-                      key(top, expr.isEmpty() ? "0" : expr, 4f, BACKGROUND, v -> {});
-                      key(top, "Вставить", 2f, SPECIAL, v -> type(expr));
-                      for (String line : new String[] {"789÷", "456×", "123−", "0.=+"}) {
-                          LinearLayout row = row();
-                          for (char c : line.toCharArray()) {
-                              String k = String.valueOf(c);
-                              key(row, k, 1f, KEY, v -> {
-                                  if (k.equals("=")) {
-                                      expr = solve(expr);
-                                  } else {
-                                      if (expr.equals("Ошибка")) expr = "";
-                                      expr += k;
-                                  }
-                                  draw();
-                              });
-                          }
-                      }
-                      LinearLayout last = row();
-                      key(last, "АБВ", 1f, SPECIAL, v -> { calc = false; draw(); });
-                      key(last, "C", 1f, KEY, v -> { expr = ""; draw(); });
-                      key(last, "⌫", 1f, SPECIAL, v -> {
-                          expr = expr.equals("Ошибка") || expr.isEmpty() ? "" : expr.substring(0, expr.length() - 1);
-                          draw();
-                      });
-                      return;
-                  }
-                  if (tools) {
-                      LinearLayout row = row();
-                      key(row, "Перевод", 1f, SPECIAL, v -> translate());
-                      key(row, "Калькулятор", 1f, SPECIAL, v -> { calc = true; tools = false; draw(); });
-                  }
-                            if (emoji) {
-                                for (String line : EMOJI) {
-                                    LinearLayout row = row();
-                                    for (int j = 0; j < line.length(); ) {
-                                        int end = j + Character.charCount(line.codePointAt(j));
-                                        if (end < line.length() && line.charAt(end) == '\uFE0F') end++;
-                                        String e = line.substring(j, end);
-                                        key(row, e, 1f, KEY, v -> type(e));
-                                        j = end;
-                                    }
-                                }
-                                LinearLayout last = row();
-                                key(last, "АБВ", 1f, SPECIAL, v -> { emoji = false; draw(); });
-                                key(last, "пробел", 3f, KEY, v -> type(" "));
-                                key(last, "⌫", 1f, SPECIAL, v -> delete());
-                                return;
-                            }
+                  letters.clear();
+                  shiftKey = null;
+                  clock = null;
+                  bar = row();
+                  drawBar();
+                  if (screen == EMOJIS) drawEmoji();
+                  else if (screen == TOOLS) drawTools();
+                  else if (screen == CALC) drawCalc();
+                  else if (screen == TIMER) drawTimer();
+                  else if (screen == NEWYEAR) drawNewYear();
+                  else drawLetters();
+              }
+
+              void drawLetters() {
                   String[] rows = symbols ? SYM : russian ? RU : EN;
                   for (int i = 0; i < rows.length; i++) {
                       LinearLayout row = row();
                       if (i == 2 && !symbols) {
-                          key(row, shift ? "⬆" : "⇧", 1.4f, SPECIAL, v -> { shift = !shift; draw(); });
+                          shiftKey = key(row, shift ? "⬆" : "⇧", 1.4f, SPECIAL, v -> setShift(!shift));
                       }
-                      for (char c : rows[i].toCharArray()) {
-                          String s = String.valueOf(c);
-                          String label = shift && !symbols ? s.toUpperCase() : s;
-                          key(row, label, 1f, KEY, v -> {
-                              type(label);
-                              if (shift) { shift = false; draw(); }
+                      for (int j = 0; j < rows[i].length(); j++) {
+                          String s = rows[i].substring(j, j + 1);
+                          String hint = i == 0 && !symbols && j < 10 ? "1234567890".substring(j, j + 1) : "";
+                          String extra = s.equals("е") ? "ё" : s.equals("ь") ? "ъ" : hint;
+                          TextView t = key(row, shift && !symbols ? s.toUpperCase() : s, 1f, KEY, hint, v -> {
+                              type(((TextView) v).getText().toString());
                           });
+                          if (!symbols) letters.add(t);
+                          if (!extra.isEmpty()) {
+                              t.setOnLongClickListener(v -> {
+                                  type(shift ? extra.toUpperCase() : extra);
+                                  return true;
+                              });
+                          }
                       }
-                      if (i == 2) {
-                          View back = key(row, "⌫", 1.4f, SPECIAL, null);
-                          back.setOnTouchListener((v, e) -> {
-                              if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                                  delete();
-                                  handler.postDelayed(repeat, 400);
-                              } else if (e.getAction() == MotionEvent.ACTION_UP
-                                      || e.getAction() == MotionEvent.ACTION_CANCEL) {
-                                  handler.removeCallbacks(repeat);
+                      if (i == 2) backspace(row, 1.4f);
+                  }
+                  LinearLayout bottom = row();
+                  key(bottom, symbols ? "АБВ" : "#1?", 1.5f, SPECIAL, v -> { symbols = !symbols; draw(); });
+                  key(bottom, "🌐", 1.2f, SPECIAL, v -> {
+                      russian = !russian;
+                      symbols = false;
+                      draw();
+                      autoShift();
+                  });
+                  key(bottom, ",", 1f, KEY, v -> type(","));
+                  key(bottom, russian ? "‹ Русский ›" : "‹ English ›", 4.5f, KEY, v -> type(" "));
+                  key(bottom, ".", 1f, KEY, v -> type("."));
+                  key(bottom, "↵", 1.5f, ENTER, v -> enter());
+              }
+
+              void backspace(LinearLayout row, float weight) {
+                  TextView back = key(row, "⌫", weight, SPECIAL, v -> {});
+                  back.setOnTouchListener((v, e) -> {
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          delete();
+                          handler.postDelayed(repeat, 400);
+                      } else if (e.getAction() == MotionEvent.ACTION_UP
+                              || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                          handler.removeCallbacks(repeat);
+                      }
+                      return true;
+                  });
+              }
+
+              void drawEmoji() {
+                  for (String line : EMOJI) {
+                      LinearLayout row = row();
+                      for (int j = 0; j < line.length(); ) {
+                          int end = j + Character.charCount(line.codePointAt(j));
+                          String e = line.substring(j, end);
+                          key(row, e, 1f, KEY, v -> type(e));
+                          j = end;
+                      }
+                  }
+                  LinearLayout last = row();
+                  key(last, "АБВ", 1f, SPECIAL, v -> show(LETTERS));
+                  key(last, "пробел", 3f, KEY, v -> type(" "));
+                  backspace(last, 1f);
+              }
+
+              void drawTools() {
+                  LinearLayout a = row();
+                  key(a, "Перевод", 1f, KEY, v -> translate());
+                  key(a, "Калькулятор", 1f, KEY, v -> show(CALC));
+                  LinearLayout b = row();
+                  key(b, "Исправить текст", 1f, KEY, v -> fix());
+                  key(b, "✨ ИИ", 1f, KEY, v -> ai());
+                  LinearLayout c = row();
+                  key(c, "Таймер", 1f, KEY, v -> show(TIMER));
+                  key(c, "До Нового года", 1f, KEY, v -> show(NEWYEAR));
+                  LinearLayout last = row();
+                  key(last, "АБВ", 1f, SPECIAL, v -> show(LETTERS));
+                  key(last, "Настройки ИИ", 1f, SPECIAL, v ->
+                          open(new Intent(this, MainActivity.class)));
+              }
+
+              void drawCalc() {
+                  LinearLayout top = row();
+                  key(top, expr.isEmpty() ? "0" : expr, 4f, BACKGROUND, v -> {});
+                  key(top, "Вставить", 2f, ENTER, v -> type(expr));
+                  for (String line : new String[] {"789÷", "456×", "123−", "0.=+"}) {
+                      LinearLayout row = row();
+                      for (char c : line.toCharArray()) {
+                          String k = String.valueOf(c);
+                          key(row, k, 1f, KEY, v -> {
+                              if (k.equals("=")) {
+                                  expr = solve(expr);
+                              } else {
+                                  if (expr.equals("Ошибка")) expr = "";
+                                  expr += k;
                               }
-                              return true;
+                              draw();
                           });
                       }
                   }
-                  LinearLayout bottom = row();
-                  key(bottom, symbols ? "АБВ" : "?123", 1.5f, SPECIAL, v -> { symbols = !symbols; draw(); });
-                  key(bottom, russian ? "RU" : "EN", 1.2f, SPECIAL, v -> {
-                      russian = !russian; symbols = false; draw();
+                  LinearLayout last = row();
+                  key(last, "АБВ", 1f, SPECIAL, v -> show(LETTERS));
+                  key(last, "C", 1f, SPECIAL, v -> { expr = ""; draw(); });
+                  key(last, "⌫", 1f, SPECIAL, v -> {
+                      expr = expr.equals("Ошибка") || expr.isEmpty() ? "" : expr.substring(0, expr.length() - 1);
+                      draw();
                   });
-                  key(bottom, ",", 1f, KEY, v -> type(","));
-                  key(bottom, "пробел", 4f, KEY, v -> type(" "));
-                  key(bottom, ".", 1f, KEY, v -> type("."));
-                  key(bottom, "⏎", 1.5f, SPECIAL, v -> enter());
+              }
+
+              void drawTimer() {
+                  for (int[] line : new int[][] {{1, 3, 5}, {10, 15, 20}, {30, 45, 60}}) {
+                      LinearLayout row = row();
+                      for (int m : line) key(row, m + " мин", 1f, KEY, v -> timer(m));
+                  }
+                  LinearLayout last = row();
+                  key(last, "АБВ", 1f, SPECIAL, v -> show(LETTERS));
+              }
+
+              void timer(int minutes) {
+                  open(new Intent(AlarmClock.ACTION_SET_TIMER)
+                          .putExtra(AlarmClock.EXTRA_LENGTH, minutes * 60)
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+                  toast("Таймер на " + minutes + " мин");
+              }
+
+              void open(Intent intent) {
+                  try {
+                      startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Exception e) {
+                      toast("Не удалось открыть");
+                  }
+              }
+
+              void drawNewYear() {
+                  clock = key(row(), untilNewYear(), 1f, BACKGROUND, v -> {});
+                  key(row(), "Вставить", 1f, ENTER, v -> type("До Нового года " + untilNewYear()));
+                  key(row(), "АБВ", 1f, SPECIAL, v -> show(LETTERS));
+                  handler.postDelayed(tick, 1000);
+              }
+
+              String untilNewYear() {
+                  Calendar next = Calendar.getInstance();
+                  next.set(next.get(Calendar.YEAR) + 1, Calendar.JANUARY, 1, 0, 0, 0);
+                  long s = (next.getTimeInMillis() - System.currentTimeMillis()) / 1000;
+                  return s / 86400 + " дн " + s % 86400 / 3600 + " ч "
+                          + s % 3600 / 60 + " мин " + s % 60 + " с";
+              }
+
+              void drawBar() {
+                  if (bar == null) return;
+                  bar.removeAllViews();
+                  key(bar, "⊞", 1f, KEY, v -> show(screen == TOOLS ? LETTERS : TOOLS));
+                  if (screen == TOOLS) {
+                      key(bar, "Всё", 1.5f, KEY, v -> menu(android.R.id.selectAll));
+                      key(bar, "Копир.", 1.5f, KEY, v -> menu(android.R.id.copy));
+                      key(bar, "Вставить", 2f, KEY, v -> menu(android.R.id.paste));
+                      key(bar, "▾", 1f, KEY, v -> requestHideSelf(0));
+                      return;
+                  }
+                  String word = currentWord();
+                  List<String> found = new ArrayList<>();
+                  if (!word.isEmpty()) {
+                      Set<String> all = new LinkedHashSet<>(learned());
+                      all.addAll(Arrays.asList(COMMON.split(" ")));
+                      String start = word.toLowerCase();
+                      for (String w : all) {
+                          if (found.size() < 2 && w.startsWith(start) && !w.equals(start)) found.add(w);
+                      }
+                  }
+                  for (int n = 0; n < 2; n++) {
+                      String w = n < found.size() ? found.get(n) : "";
+                      if (!w.isEmpty() && Character.isUpperCase(word.charAt(0))) {
+                          w = w.substring(0, 1).toUpperCase() + w.substring(1);
+                      }
+                      String result = w;
+                      key(bar, result, 3f, BACKGROUND, v -> {
+                          InputConnection ic = getCurrentInputConnection();
+                          if (ic == null || result.isEmpty()) return;
+                          ic.deleteSurroundingText(currentWord().length(), 0);
+                          ic.commitText(result + " ", 1);
+                      });
+                  }
+                  key(bar, "Aa", 1f, KEY, v -> changeCase());
+                  key(bar, "☺", 1f, KEY, v -> show(EMOJIS));
+              }
+
+              LinearLayout row() {
+                  LinearLayout row = new LinearLayout(this);
+                  root.addView(row);
+                  return row;
+              }
+
+              TextView key(LinearLayout row, String label, float weight, String color, View.OnClickListener click) {
+                  return key(row, label, weight, color, "", click);
+              }
+
+              TextView key(LinearLayout row, String label, float weight, String color, String hint,
+                           View.OnClickListener click) {
+                  float density = getResources().getDisplayMetrics().density;
+                  Paint small = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  small.setColor(Color.LTGRAY);
+                  small.setTextSize(10 * density);
+                  TextView t = new TextView(this) {
+                      @Override
+                      protected void onDraw(Canvas canvas) {
+                          super.onDraw(canvas);
+                          if (!hint.isEmpty()) canvas.drawText(hint, getWidth() - 9 * density, 12 * density, small);
+                      }
+                  };
+                  t.setText(label);
+                  t.setTextSize(label.length() > 3 ? 15 : 21);
+                  t.setSingleLine(true);
+                  t.setEllipsize(TextUtils.TruncateAt.END);
+                  t.setTextColor(Color.WHITE);
+                  t.setGravity(Gravity.CENTER);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(Color.parseColor(color));
+                  bg.setCornerRadius(8 * density);
+                  t.setBackground(bg);
+                  t.setOnClickListener(v -> {
+                      v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                      click.onClick(v);
+                  });
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, (int) (50 * density), weight);
+                  p.setMargins(4, 5, 4, 5);
+                  row.addView(t, p);
+                  return t;
+              }
+
+              void type(String s) {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  if (s.equals(" ") || s.equals(",") || s.equals(".")) learn();
+                  ic.commitText(s, 1);
+              }
+
+              void delete() {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  if (TextUtils.isEmpty(ic.getSelectedText(0))) ic.deleteSurroundingTextInCodePoints(1, 0);
+                  else ic.commitText("", 1);
+              }
+
+              void enter() {
+                  InputConnection ic = getCurrentInputConnection();
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  if (ic == null || info == null) return;
+                  int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                  boolean noAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+                  if (!noAction && action != EditorInfo.IME_ACTION_NONE
+                          && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                      ic.performEditorAction(action);
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+                  }
+              }
+
+              boolean isPrivate() {
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  if (info == null) return true;
+                  int type = info.inputType & 0xfff;
+                  return type == 0x81 || type == 0x91 || type == 0xe1 || type == 0x12
+                          || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
+              }
+
+              String currentWord() {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null || isPrivate()) return "";
+                  CharSequence before = ic.getTextBeforeCursor(40, 0);
+                  if (before == null) return "";
+                  int start = before.length();
+                  while (start > 0 && Character.isLetter(before.charAt(start - 1))) start--;
+                  return before.subSequence(start, before.length()).toString();
+              }
+
+              Set<String> learned() {
+                  return getSharedPreferences("words", MODE_PRIVATE).getStringSet("list", new HashSet<>());
+              }
+
+              void learn() {
+                  String word = currentWord().toLowerCase();
+                  if (word.length() < 3) return;
+                  Set<String> words = new HashSet<>(learned());
+                  if (words.add(word)) {
+                      getSharedPreferences("words", MODE_PRIVATE).edit().putStringSet("list", words).apply();
+                  }
+              }
+
+              void menu(int id) {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic != null) ic.performContextMenuAction(id);
+              }
+
+              void changeCase() {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  CharSequence sel = ic.getSelectedText(0);
+                  if (TextUtils.isEmpty(sel)) return;
+                  String t = sel.toString();
+                  ic.commitText(t.equals(t.toUpperCase()) ? t.toLowerCase() : t.toUpperCase(), 1);
               }
 
               String solve(String e) {
                   try {
                       String t = e.replace("×", "*").replace("÷", "/").replace("−", "-");
-                      double sum = 0;
                       java.util.regex.Matcher m = java.util.regex.Pattern
                               .compile("([+-]?)(-?[0-9.]+(?:[*/]-?[0-9.]+)*)").matcher(t);
+                      double sum = 0;
                       int end = 0;
                       while (m.find()) {
                           if (m.start() != end || (end > 0 && m.group(1).isEmpty())) return "Ошибка";
@@ -273,210 +589,107 @@ jobs:
                   Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
               }
 
-              void translate() {
+              // Берёт выделенный текст (или текст до курсора), обрабатывает и заменяет
+              void process(Job job) {
                   InputConnection ic = getCurrentInputConnection();
-                  if (ic == null || isPrivate()) return;
+                  if (ic == null) return;
+                  if (isPrivate()) { toast("В этом поле отключено"); return; }
                   CharSequence sel = ic.getSelectedText(0);
                   boolean selected = !TextUtils.isEmpty(sel);
-                  CharSequence source = selected ? sel : ic.getTextBeforeCursor(501, 0);
+                  CharSequence source = selected ? sel : ic.getTextBeforeCursor(2000, 0);
                   if (TextUtils.isEmpty(source)) { toast("Сначала напишите текст"); return; }
                   String text = source.toString();
-                  if (text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 500) {
-                      toast("Выделите кусок покороче");
-                      return;
-                  }
-                  String pair = text.matches("(?s).*[а-яА-ЯёЁ].*") ? "ru|en" : "en|ru";
-                  toast("Перевожу…");
+                  toast("Подождите…");
                   new Thread(() -> {
                       try {
-                          java.net.URL url = new java.net.URL("https://api.mymemory.translated.net/get?q="
-                                  + java.net.URLEncoder.encode(text, "UTF-8")
-                                  + "&langpair=" + java.net.URLEncoder.encode(pair, "UTF-8"));
-                          java.net.HttpURLConnection c = (java.net.HttpURLConnection) url.openConnection();
-                          c.setConnectTimeout(8000);
-                          c.setReadTimeout(8000);
-                          String body;
-                          try (java.util.Scanner in = new java.util.Scanner(c.getInputStream(), "UTF-8")) {
-                              body = in.useDelimiter("\\A").next();
-                          }
-                          org.json.JSONObject json = new org.json.JSONObject(body);
-                          if (json.getInt("responseStatus") != 200) throw new Exception();
-                          String result = json.getJSONObject("responseData").getString("translatedText");
+                          String result = job.run(text);
                           handler.post(() -> {
                               InputConnection now = getCurrentInputConnection();
                               if (now != ic) return;
                               CharSequence check = selected ? now.getSelectedText(0)
-                                      : now.getTextBeforeCursor(501, 0);
+                                      : now.getTextBeforeCursor(2000, 0);
                               if (check == null || !text.equals(check.toString())) return;
                               if (!selected) now.deleteSurroundingText(text.length(), 0);
                               now.commitText(result, 1);
                           });
-                      } catch (Exception x) {
-                          handler.post(() -> toast("Не удалось перевести"));
+                      } catch (Exception e) {
+                          handler.post(() -> toast("Не получилось: " + e.getMessage()));
                       }
                   }).start();
               }
 
-                        void drawBar() {
-                            if (bar == null) return;
-                            bar.removeAllViews();
-                            key(bar, "⊞", 1f, KEY, v -> { tools = !tools; calc = false; emoji = false; draw(); });
-                            if (tools) {
-                                key(bar, "Всё", 1.5f, KEY, v -> menu(android.R.id.selectAll));
-                                key(bar, "Копир.", 1.5f, KEY, v -> menu(android.R.id.copy));
-                                key(bar, "Вставить", 2f, KEY, v -> menu(android.R.id.paste));
-                                key(bar, "▾", 1f, KEY, v -> requestHideSelf(0));
-                                return;
-                            }
-                            String word = currentWord();
-                            java.util.List<String> found = new java.util.ArrayList<>();
-                            if (!word.isEmpty()) {
-                                java.util.Set<String> all = new java.util.LinkedHashSet<>(learned());
-                                all.addAll(java.util.Arrays.asList(COMMON.split(" ")));
-                                String start = word.toLowerCase();
-                                for (String w : all) {
-                                    if (found.size() < 2 && w.startsWith(start) && !w.equals(start)) found.add(w);
-                                }
-                            }
-                            for (int n = 0; n < 2; n++) {
-                                String w = n < found.size() ? found.get(n) : "";
-                                if (!w.isEmpty() && Character.isUpperCase(word.charAt(0))) {
-                                    w = w.substring(0, 1).toUpperCase() + w.substring(1);
-                                }
-                                String result = w;
-                                key(bar, result, 3f, BACKGROUND, v -> {
-                                    InputConnection ic = getCurrentInputConnection();
-                                    if (ic == null || result.isEmpty()) return;
-                                    ic.deleteSurroundingText(currentWord().length(), 0);
-                                    ic.commitText(result + " ", 1);
-                                });
-                            }
-                            key(bar, "Aa", 1f, KEY, v -> changeCase());
-                            key(bar, "☺", 1f, KEY, v -> { emoji = !emoji; draw(); });
-                        }
-
-                        boolean isPrivate() {
-                            EditorInfo info = getCurrentInputEditorInfo();
-                            if (info == null) return true;
-                            int type = info.inputType & 0xfff;
-                            return type == 0x81 || type == 0x91 || type == 0xe1 || type == 0x12
-                                    || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0;
-                        }
-
-                        String currentWord() {
-                            InputConnection ic = getCurrentInputConnection();
-                            if (ic == null || isPrivate()) return "";
-                            CharSequence before = ic.getTextBeforeCursor(40, 0);
-                            if (before == null) return "";
-                            int start = before.length();
-                            while (start > 0 && Character.isLetter(before.charAt(start - 1))) start--;
-                            return before.subSequence(start, before.length()).toString();
-                        }
-
-                        java.util.Set<String> learned() {
-                            return getSharedPreferences("words", MODE_PRIVATE)
-                                    .getStringSet("list", new java.util.HashSet<>());
-                        }
-
-                        void learn() {
-                            String word = currentWord().toLowerCase();
-                            if (word.length() < 3) return;
-                            java.util.Set<String> words = new java.util.HashSet<>(learned());
-                            if (words.add(word)) {
-                                getSharedPreferences("words", MODE_PRIVATE).edit().putStringSet("list", words).apply();
-                            }
-                        }
-
-                        void menu(int id) {
-                            InputConnection ic = getCurrentInputConnection();
-                            if (ic != null) ic.performContextMenuAction(id);
-                        }
-
-                        void changeCase() {
-                            InputConnection ic = getCurrentInputConnection();
-                            if (ic == null) return;
-                            CharSequence sel = ic.getSelectedText(0);
-                            if (TextUtils.isEmpty(sel)) return;
-                            String t = sel.toString();
-                            ic.commitText(t.equals(t.toUpperCase()) ? t.toLowerCase() : t.toUpperCase(), 1);
-                        }
-
-                        @Override
-                        public void onUpdateSelection(int a, int b, int c, int d, int e, int f) {
-                            super.onUpdateSelection(a, b, c, d, e, f);
-                            drawBar();
-                        }
-
-                        @Override
-                        public void onStartInputView(EditorInfo info, boolean restarting) {
-                            super.onStartInputView(info, restarting);
-                            emoji = false;
-                            tools = false;
-                            calc = false;
-                            expr = "";
-                            draw();
-                        }
-
-              LinearLayout row() {
-                  LinearLayout row = new LinearLayout(this);
-                  root.addView(row);
-                  return row;
-              }
-
-              View key(LinearLayout row, String label, float weight, String color, View.OnClickListener click) {
-                  TextView t = new TextView(this);
-                  t.setText(label);
-                  t.setTextSize(20);
-                  t.setSingleLine(true);
-                  t.setEllipsize(TextUtils.TruncateAt.END);
-                  t.setTextColor(Color.parseColor(TEXT));
-                  t.setGravity(Gravity.CENTER);
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setColor(Color.parseColor(color));
-                  bg.setCornerRadius(16);
-                  t.setBackground(bg);
-                  if (click != null) {
-                      t.setOnClickListener(v -> {
-                          v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                          click.onClick(v);
-                      });
+              static JSONObject request(String address, String body, String type, String key) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) new URL(address).openConnection();
+                  c.setConnectTimeout(10000);
+                  c.setReadTimeout(60000);
+                  if (key != null) c.setRequestProperty("Authorization", "Bearer " + key);
+                  if (body != null) {
+                      c.setDoOutput(true);
+                      c.setRequestProperty("Content-Type", type);
+                      try (OutputStream out = c.getOutputStream()) {
+                          out.write(body.getBytes("UTF-8"));
+                      }
                   }
-                  int height = (int) (52 * getResources().getDisplayMetrics().density);
-                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, height, weight);
-                  p.setMargins(3, 5, 3, 5);
-                  row.addView(t, p);
-                  return t;
-              }
-
-              void type(String s) {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  if (s.equals(" ") || s.equals(",") || s.equals(".")) learn();
-                  ic.commitText(s, 1);
-              }
-
-              void delete() {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  if (TextUtils.isEmpty(ic.getSelectedText(0))) {
-                      ic.deleteSurroundingTextInCodePoints(1, 0);
-                  } else {
-                      ic.commitText("", 1);
+                  if (c.getResponseCode() != 200) throw new Exception("ошибка " + c.getResponseCode());
+                  try (Scanner in = new Scanner(c.getInputStream(), "UTF-8")) {
+                      return new JSONObject(in.useDelimiter("\\A").next());
                   }
               }
 
-              void enter() {
-                  InputConnection ic = getCurrentInputConnection();
-                  EditorInfo info = getCurrentInputEditorInfo();
-                  if (ic == null || info == null) return;
-                  int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
-                  boolean noAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
-                  if (!noAction && action != EditorInfo.IME_ACTION_NONE
-                          && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
-                      ic.performEditorAction(action);
-                  } else {
-                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+              static boolean cyrillic(String text) {
+                  return text.matches("(?s).*[а-яА-ЯёЁ].*");
+              }
+
+              void translate() {
+                  process(text -> {
+                      if (text.getBytes("UTF-8").length > 500) throw new Exception("выделите кусок покороче");
+                      String pair = cyrillic(text) ? "ru|en" : "en|ru";
+                      JSONObject json = request("https://api.mymemory.translated.net/get?q="
+                              + URLEncoder.encode(text, "UTF-8") + "&langpair="
+                              + URLEncoder.encode(pair, "UTF-8"), null, null, null);
+                      if (json.getInt("responseStatus") != 200) throw new Exception("сервис отказал");
+                      return json.getJSONObject("responseData").getString("translatedText");
+                  });
+              }
+
+              void fix() {
+                  process(text -> {
+                      JSONObject json = request("https://api.languagetool.org/v2/check",
+                              "language=" + (cyrillic(text) ? "ru-RU" : "en-US")
+                                      + "&text=" + URLEncoder.encode(text, "UTF-8"),
+                              "application/x-www-form-urlencoded", null);
+                      JSONArray matches = json.getJSONArray("matches");
+                      StringBuilder out = new StringBuilder(text);
+                      int limit = text.length();
+                      for (int i = matches.length() - 1; i >= 0; i--) {
+                          JSONObject m = matches.getJSONObject(i);
+                          JSONArray options = m.getJSONArray("replacements");
+                          int from = m.getInt("offset"), to = from + m.getInt("length");
+                          if (options.length() == 0 || to > limit) continue;
+                          out.replace(from, to, options.getJSONObject(0).getString("value"));
+                          limit = from;
+                      }
+                      return out.toString();
+                  });
+              }
+
+              void ai() {
+                  SharedPreferences p = getSharedPreferences("ai", MODE_PRIVATE);
+                  String key = p.getString("key", ""), url = p.getString("url", ""), model = p.getString("model", "");
+                  if (!p.getBoolean("on", false) || key.isEmpty() || url.isEmpty() || model.isEmpty()) {
+                      toast("Включите ИИ в настройках");
+                      open(new Intent(this, MainActivity.class));
+                      return;
                   }
+                  process(text -> {
+                      JSONObject body = new JSONObject()
+                              .put("model", model)
+                              .put("messages", new JSONArray()
+                                      .put(new JSONObject().put("role", "user").put("content", text)));
+                      return request(url, body.toString(), "application/json", key)
+                              .getJSONArray("choices").getJSONObject(0)
+                              .getJSONObject("message").getString("content").trim();
+                  });
               }
           }
           EOF
